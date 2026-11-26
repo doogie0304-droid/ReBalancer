@@ -6,21 +6,24 @@
 포트폴리오 변경/작업 실행 같은 위험한 엔드포인트에는 닿지 않는다.
 """
 
+import base64
 import hmac
 import hashlib
+import json
 import logging
 import time
 from datetime import date, datetime, timezone
 from html import escape as _html_escape
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, Form, Request, status
+from fastapi import Depends, FastAPI, File, Form, Request, UploadFile, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
 from config import PENSION_ETFS, IRP_PORTFOLIO, LOG_LEVEL, PORTFOLIO_EDIT_PIN, PORTFOLIO_SESSION_SECRET
 from database import get_db, ETFPrice, MomentumScore
 from portfolio_engine import PortfolioEngine
+import nh_trade_import
 from performance_report_engine import PerformanceReportEngine, ACCOUNT_TYPES
 
 logging.basicConfig(level=getattr(logging, LOG_LEVEL), format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -363,6 +366,7 @@ def _render_portfolio_edit_page(
     </head>
     <body>
         <h2>포트폴리오 관리</h2>
+        <p><a href="/portfolio/import"><button type="button">📄 나무증권 거래내역 파일로 가져오기</button></a></p>
         {message_html}
         {tables_html if tables_html else '<p>보유 종목이 없습니다.</p>'}
 
@@ -421,11 +425,13 @@ async def portfolio_edit_page(
     request: Request,
     edit_ticker: str = "",
     edit_account: str = "",
+    msg: str = "",
     db: Session = Depends(get_db),
 ):
     if not _has_valid_session(request):
         return RedirectResponse(url="/portfolio/login", status_code=status.HTTP_303_SEE_OTHER)
-    return _render_portfolio_edit_page(db, edit_ticker=edit_ticker, edit_account=edit_account)
+    message = _IMPORT_MESSAGES["applied"] if msg == "imported" else ""
+    return _render_portfolio_edit_page(db, message=message, edit_ticker=edit_ticker, edit_account=edit_account)
 
 
 @app.post("/portfolio/edit/upsert")
@@ -465,6 +471,230 @@ async def portfolio_edit_delete(
     engine = PortfolioEngine(db)
     engine.delete_portfolio_holding(ticker, account_type)
     return RedirectResponse(url="/portfolio/edit", status_code=status.HTTP_303_SEE_OTHER)
+
+
+# ---------------------------------------------------------------------------
+# 나무증권 종합거래내역 파일 업로드 -> 보유수량/평단가/예수금 일괄 반영
+# 1) 업로드하면 미리보기만 보여주고, 계산 결과는 서명된 hidden 값으로 넘긴다
+# 2) "반영" 버튼에서 서명을 검증한 뒤에만 DB에 쓴다 (파일을 서버에 저장하지 않음)
+# ---------------------------------------------------------------------------
+_IMPORT_MAX_BYTES = 3 * 1024 * 1024
+_IMPORT_TTL = 30 * 60
+_IMPORT_MESSAGES = {
+    "applied": "거래내역을 반영했습니다",
+    "expired": "미리보기가 만료되었거나 올바르지 않습니다. 파일을 다시 올려 주세요",
+}
+_IMPORT_STYLE = """
+    body { font-family: sans-serif; padding: 16px; }
+    .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    table { border-collapse: collapse; width: 100%; min-width: 600px; font-size: 14px; }
+    th, td { border: 1px solid #ccc; padding: 6px 8px; text-align: right; white-space: nowrap; }
+    th:first-child, td:first-child { text-align: left; white-space: normal; }
+    th { background: #f4f4f5; }
+    td.changed { font-weight: bold; color: #d92626; }
+    tr.skip td { color: #999; }
+    .warn { color: #b45309; }
+    .error { color: #dc2626; }
+    .msg { color: #16a34a; font-weight: bold; }
+    .hint { color: #888; font-size: 12px; }
+    form { margin: 12px 0; }
+    button, select, input { padding: 6px 12px; font-size: 14px; }
+"""
+
+
+def _import_name_map() -> dict:
+    return {info["name"]: t for t, info in _ALL_ETFS.items() if t != "CASH"}
+
+
+def _sign_import(payload: str) -> str:
+    return hmac.new(PORTFOLIO_SESSION_SECRET.encode(), ("import:" + payload).encode(), hashlib.sha256).hexdigest()
+
+
+def _import_page(body: str) -> str:
+    return f"""
+    <html>
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>거래내역 가져오기</title>
+        <style>{_IMPORT_STYLE}</style>
+    </head>
+    <body>
+        <h2>거래내역 가져오기</h2>
+        {body}
+        <p><a href="/portfolio/edit">← 포트폴리오 관리로</a></p>
+    </body>
+    </html>
+    """
+
+
+def _import_form_html(error: str = "", message: str = "", account: str = "") -> str:
+    err = f'<p class="error">{_esc(error)}</p>' if error else ""
+    msg = f'<p class="msg">{_esc(message)}</p>' if message else ""
+    return f"""
+        {msg}{err}
+        <form method="post" action="/portfolio/import/preview" enctype="multipart/form-data">
+            <select name="account_type" required>{_account_options_html(account)}</select>
+            <input type="file" name="file" accept=".xls,.csv,.html,.htm" required>
+            <button type="submit">미리보기</button>
+        </form>
+        <p class="hint">
+            나무증권 → 종합거래내역(간략)을 <b>계좌별로</b> 받아 올려 주세요 (.xls 또는 .csv).<br>
+            평단가를 정확히 계산하려면 <b>그 계좌에서 처음 매수하기 전 날짜부터</b> 오늘까지로 받아야 합니다.<br>
+            먼저 미리보기만 보여주고, "반영"을 눌러야 저장됩니다.
+        </p>
+    """
+
+
+@app.get("/portfolio/import", response_class=HTMLResponse)
+async def portfolio_import_page(request: Request, msg: str = ""):
+    if not _has_valid_session(request):
+        return RedirectResponse(url="/portfolio/login", status_code=status.HTTP_303_SEE_OTHER)
+    return _import_page(_import_form_html(message=_IMPORT_MESSAGES.get(msg, "") if msg == "applied" else "",
+                                          error=_IMPORT_MESSAGES.get(msg, "") if msg == "expired" else ""))
+
+
+@app.post("/portfolio/import/preview", response_class=HTMLResponse)
+async def portfolio_import_preview(
+    request: Request,
+    account_type: str = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    if not _has_valid_session(request):
+        return RedirectResponse(url="/portfolio/login", status_code=status.HTTP_303_SEE_OTHER)
+    if account_type not in _PORTFOLIO_ACCOUNTS:
+        return _import_page(_import_form_html(error="계좌를 선택해 주세요"))
+
+    raw = await file.read(_IMPORT_MAX_BYTES + 1)
+    if len(raw) > _IMPORT_MAX_BYTES:
+        return _import_page(_import_form_html(error="파일이 너무 큽니다 (3MB 이하)", account=account_type))
+    try:
+        result = nh_trade_import.compute(raw, _import_name_map())
+    except (nh_trade_import.ImportFormatError, ValueError) as e:
+        logger.warning(f"trade import parse failed ({len(raw)} bytes, head={raw[:16]!r}): {e}")
+        msg = str(e) if isinstance(e, nh_trade_import.ImportFormatError) else "파일 내용을 읽지 못했습니다"
+        return _import_page(_import_form_html(error=msg, account=account_type))
+
+    engine = PortfolioEngine(db)
+    current = {h.ticker: h for h in engine.get_portfolio_by_account(account_type)}
+
+    apply_rows = []      # [ticker, qty, avg]
+    rows_html = ""
+    overlap = 0
+    for h in result.holdings:
+        cur = current.get(h.ticker) if h.ticker else None
+        if cur:
+            overlap += 1
+        will_apply = h.status == "ok" and h.ticker is not None and (h.quantity > 0 or cur is not None)
+        if h.status == "ok" and h.ticker is None and h.quantity == 0:
+            continue  # 이미 다 판 미등록 종목은 표시할 필요 없음
+        cur_qty = f"{cur.quantity:g}" if cur else "-"
+        cur_avg = f"{cur.avg_buy_price:,.0f}" if cur else "-"
+        new_qty = f"{h.quantity:g}"
+        new_avg = f"{h.avg_price:,.2f}" if h.quantity > 0 else "-"
+        qty_cls = ' class="changed"' if will_apply and (not cur or abs(cur.quantity - h.quantity) > 1e-9) else ""
+        avg_cls = ' class="changed"' if will_apply and h.quantity > 0 and (not cur or abs(cur.avg_buy_price - h.avg_price) >= 1) else ""
+        if will_apply:
+            apply_rows.append([h.ticker, h.quantity, h.avg_price])
+            note = "보유 종료 → 삭제" if h.quantity == 0 else ""
+        elif h.status == "ok" and h.quantity == 0:
+            note = "보유 없음 (변경 없음)"
+        else:
+            note = h.note or "반영 안 함"
+        row_attr = "" if will_apply else ' class="skip"'
+        rows_html += (
+            f"<tr{row_attr}>"
+            f"<td>{_esc(h.name)}<br><span class=\"hint\">{_esc(h.ticker or '미등록')}</span></td>"
+            f"<td>{cur_qty}</td><td>{cur_avg}</td>"
+            f"<td{qty_cls}>{new_qty}</td><td{avg_cls}>{new_avg}</td>"
+            f"<td>{h.last_trade_date}</td><td style=\"text-align:left\">{_esc(note)}</td></tr>"
+        )
+
+    cash_row = ""
+    if result.cash is not None:
+        cur_cash = current.get("CASH")
+        cur_cash_txt = f"{cur_cash.quantity:,.0f}" if cur_cash else "-"
+        cash_cls = ' class="changed"' if not cur_cash or abs(cur_cash.quantity - result.cash) >= 1 else ""
+        cash_row = (f"<tr><td>현금(예수금)</td><td colspan=\"2\">{cur_cash_txt}</td>"
+                    f"<td colspan=\"2\"{cash_cls}>{result.cash:,.0f}</td><td>{result.period_end}</td><td></td></tr>")
+
+    payload = json.dumps({"a": account_type, "h": apply_rows, "c": result.cash, "t": int(time.time())},
+                         ensure_ascii=False, separators=(",", ":"))
+    payload_b64 = base64.urlsafe_b64encode(payload.encode()).decode()
+
+    warn = ""
+    if current and overlap == 0:
+        warn = (f'<p class="warn">⚠️ 이 파일의 종목이 현재 {_esc(account_type)} 보유와 하나도 겹치지 않습니다. '
+                f"다른 계좌의 파일이 아닌지 확인해 주세요.</p>")
+    skipped = [h for h in result.holdings if h.status in ("opening_position", "mismatch")]
+    if skipped:
+        warn += '<p class="warn">⚠️ 회색 줄은 계산을 믿을 수 없어 반영하지 않습니다 (기존 값 유지).</p>'
+
+    body = f"""
+        <p><b>{_esc(account_type)}</b> · 파일 기간 {result.period_start} ~ {result.period_end} · 매수/매도 {result.trade_count}건</p>
+        {warn}
+        <div class="table-scroll">
+        <table>
+            <tr><th>종목</th><th>현재 수량</th><th>현재 평단</th><th>새 수량</th><th>새 평단</th><th>마지막 거래</th><th>비고</th></tr>
+            {rows_html}
+            {cash_row}
+        </table>
+        </div>
+        <form method="post" action="/portfolio/import/apply"
+              onsubmit="return confirm('{_esc(account_type)} 계좌에 반영할까요?')">
+            <input type="hidden" name="payload" value="{_esc(payload_b64)}">
+            <input type="hidden" name="sig" value="{_sign_import(payload_b64)}">
+            <button type="submit">반영</button>
+            <a href="/portfolio/import"><button type="button">취소</button></a>
+        </form>
+        <p class="hint">빨간 굵은 글씨가 바뀌는 값입니다. 파일에 없는 종목은 그대로 둡니다.</p>
+    """
+    return _import_page(body)
+
+
+@app.post("/portfolio/import/apply")
+async def portfolio_import_apply(
+    request: Request,
+    payload: str = Form(...),
+    sig: str = Form(...),
+    db: Session = Depends(get_db),
+):
+    if not _has_valid_session(request):
+        return RedirectResponse(url="/portfolio/login", status_code=status.HTTP_303_SEE_OTHER)
+    expired = RedirectResponse(url="/portfolio/import?msg=expired", status_code=status.HTTP_303_SEE_OTHER)
+    if not hmac.compare_digest(sig, _sign_import(payload)):
+        return expired
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload.encode()).decode())
+    except (ValueError, TypeError):
+        return expired
+    if time.time() - data.get("t", 0) > _IMPORT_TTL or data.get("a") not in _PORTFOLIO_ACCOUNTS:
+        return expired
+
+    account_type = data["a"]
+    engine = PortfolioEngine(db)
+    for ticker, qty, avg in data.get("h", []):
+        if ticker not in _ALL_ETFS or ticker == "CASH":
+            continue
+        existing = engine.get_portfolio_by_ticker(ticker, account_type)
+        if qty <= 0:
+            if existing:
+                engine.delete_portfolio_holding(ticker, account_type)
+        elif existing:
+            engine.update_portfolio_holding(ticker, qty, avg, account_type)
+        else:
+            engine.add_portfolio_holding(ticker, qty, avg, account_type)
+
+    cash = data.get("c")
+    if cash is not None:
+        if engine.get_portfolio_by_ticker("CASH", account_type):
+            engine.update_portfolio_holding("CASH", cash, 1, account_type)
+        else:
+            engine.add_portfolio_holding("CASH", cash, 1, account_type)
+
+    logger.info(f"trade import applied: {account_type} holdings={len(data.get('h', []))} cash={cash}")
+    return RedirectResponse(url="/portfolio/edit?msg=imported", status_code=status.HTTP_303_SEE_OTHER)
 
 
 def _pct_cell(value) -> str:
